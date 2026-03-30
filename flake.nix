@@ -170,6 +170,18 @@
           fi
 
 
+          ALLOW_HOSTS="''${MITM_ALLOW_HOSTS:-models.dev}"
+
+          # Build /etc/hosts with resolved IPs for allowed hosts
+          # The jail has no network, so we must pre-resolve DNS
+          mkdir -p /tmp/jailed-etc
+          echo "127.0.0.1 localhost" > /tmp/jailed-etc/hosts
+          for host in ''${ALLOW_HOSTS}; do
+            if hostIp=$(getent hosts ''${host} 2>/dev/null | awk '{print $1}'); then
+              echo "''${hostIp} ''${host}" >> /tmp/jailed-etc/hosts
+            fi
+          done
+
           # Test 1: Verify opencode config exists
           # The config is mounted from the host at ~/.config/opencode
           if [ ! -f "$HOME/.config/opencode/opencode.json" ]; then
@@ -189,13 +201,21 @@
           fi
           echo "ASSERTION PASSED: www.example.com not reachable without proxy"
 
+          # Use tinyproxy wrapped with ip2unix.
+          # ip2unix converts tinyproxy's TCP connections to Unix socket.
+          # mitmproxy runs in transparent mode and enforces allow-list.
+          cat > /tmp/tinyproxy.conf << EOF
+Port ''${MITM_PORT}
+Listen 127.0.0.1
+ConnectPort 443
+ConnectPort 80
+EOF
 
-          # Use socat to forward localhost:MITM_PORT to the Unix socket.
-          # This allows standard HTTP_PROXY env vars to work.
-          # Start socat in background, then use HTTP_PROXY.
-          ${pkgs.socat}/bin/socat TCP-LISTEN:"''${MITM_PORT}",fork,reuseaddr \
-            UNIX-CONNECT:"''${SOCK_DIR}/proxy.sock" &
-          SOCAT_PID=$!
+          # Wrap tinyproxy with ip2unix to forward to Unix socket
+          ${ip2unixPkg}/bin/ip2unix \
+            -r out,path="''${SOCK_DIR}/proxy.sock" \
+            -- ${pkgs.tinyproxy}/bin/tinyproxy -c /tmp/tinyproxy.conf -d &
+          TINY_PID=$!
           sleep 1
 
           # Now use standard HTTP proxy pointing to localhost
@@ -206,7 +226,14 @@
           export NO_PROXY="localhost,127.0.0.1"
           export no_proxy="localhost,127.0.0.1"
 
-          # Test 3: Verify proxy blocks non-allowed hosts (with HTTP_PROXY set)
+          # Test 3: Verify allowed host is reachable via HTTP_PROXY (tinyproxy)
+          if ! ${pkgs.curl}/bin/curl -sSf --connect-timeout 10 https://models.dev >/dev/null 2>&1; then
+            echo "ASSERTION FAILED: models.dev not reachable via HTTP_PROXY" >&2
+            exit 1
+          fi
+          echo "ASSERTION PASSED: models.dev is reachable via HTTP_PROXY"
+
+          # Test 4: Verify proxy blocks non-allowed hosts (with HTTP_PROXY set)
           if ${pkgs.curl}/bin/curl -sSf --connect-timeout 5 http://www.example.com >/dev/null 2>&1; then
             echo "ASSERTION FAILED: Proxy allows non-allowed host (www.example.com reachable with proxy)" >&2
             exit 1
@@ -215,8 +242,8 @@
 
           echo "All assertion tests passed!"
 
-          # Run opencode and ensure socat is killed when it exits
-          trap "kill ''${SOCAT_PID} 2>/dev/null || true" EXIT
+          # Run opencode and ensure tinyproxy is killed when it exits
+          trap "kill ''${TINY_PID} 2>/dev/null || true" EXIT
 
           exec ${llm-agents.packages.${system}.opencode}/bin/opencode "$@"
         '';
@@ -240,21 +267,24 @@
             # Config paths - mount the host's opencode config into the jail
             # These use tilde expansion to get the actual host home path
             ++ (map (p: readwrite (noescape p)) opencodeConfigPaths)
-            ++ [ (add-pkg-deps (commonPkgs ++ [ ip2unixPkg pkgs.socat llm-agents.packages.${system}.opencode ])) ]
+            ++ [ (add-pkg-deps (commonPkgs ++ [ ip2unixPkg pkgs.tinyproxy llm-agents.packages.${system}.opencode ])) ]
             # At build time, we always add bind mounts for the socket directory
             # and mitmproxy config directory. At runtime, these directories exist
             # on the host and the bind mounts will work. The CA will be in the
             # mitmproxy-conf directory after mitmproxy runs on the host.
             ++ [ (add-runtime ''
-                   SOCK_DIR="/tmp/jailed-agents"
-                   MITM_CONF_DIR="''${SOCK_DIR}/mitmproxy-conf"
+                    SOCK_DIR="/tmp/jailed-agents"
+                    MITM_CONF_DIR="''${SOCK_DIR}/mitmproxy-conf"
 
-                   # Always bind the socket directory
-                   RUNTIME_ARGS+=(--bind "''${SOCK_DIR}" "''${SOCK_DIR}")
+                    # Always bind the socket directory
+                    RUNTIME_ARGS+=(--bind "''${SOCK_DIR}" "''${SOCK_DIR}")
 
-                   # Always bind the mitmproxy config directory
-                   RUNTIME_ARGS+=(--bind "''${MITM_CONF_DIR}" "''${MITM_CONF_DIR}")
-                 '') ]
+                    # Always bind the mitmproxy config directory
+                    RUNTIME_ARGS+=(--bind "''${MITM_CONF_DIR}" "''${MITM_CONF_DIR}")
+
+                    # Bind mount /etc/hosts for DNS resolution (jail has no network)
+                    RUNTIME_ARGS+=(--bind "''${SOCK_DIR}/hosts" "/etc/hosts")
+                  '') ]
           );
 
         # Host-side mitmproxy that listens on 127.0.0.1:PORT but is wrapped by
@@ -309,6 +339,16 @@
           # build time. We use /tmp/jailed-agents which is writable by any user.
           SOCK_DIR="/tmp/jailed-agents"
           mkdir -p "''${SOCK_DIR}"
+
+          # Create /etc/hosts with allowed hosts for DNS resolution in the jail
+          ALLOW_HOSTS="''${MITM_ALLOW_HOSTS:-models.dev}"
+          echo "127.0.0.1 localhost" > "''${SOCK_DIR}/hosts"
+          for host in ''${ALLOW_HOSTS}; do
+            if hostIp=$(getent hosts ''${host} 2>/dev/null | awk '{print $1}'); then
+              echo "''${hostIp} ''${host}" >> "''${SOCK_DIR}/hosts"
+            fi
+          done
+
           export SOCK_DIR
 
           # Ensure mitmproxy and the ip2unix rule agree on the proxy port.
