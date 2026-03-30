@@ -169,24 +169,6 @@
             fi
           fi
 
-          # Use socat to forward localhost:MITM_PORT to the Unix socket.
-          # This allows standard HTTP_PROXY env vars to work.
-          # Start socat in background, then use HTTP_PROXY.
-          ${pkgs.socat}/bin/socat TCP-LISTEN:"''${MITM_PORT}",fork,reuseaddr \
-            UNIX-CONNECT:"''${SOCK_DIR}/proxy.sock" &
-          SOCAT_PID=$!
-          sleep 1
-
-          # Now use standard HTTP proxy pointing to localhost
-          export HTTP_PROXY="http://127.0.0.1:''${MITM_PORT}"
-          export HTTPS_PROXY="http://127.0.0.1:''${MITM_PORT}"
-          export http_proxy="http://127.0.0.1:''${MITM_PORT}"
-          export https_proxy="http://127.0.0.1:''${MITM_PORT}"
-          export NO_PROXY="localhost,127.0.0.1"
-          export no_proxy="localhost,127.0.0.1"
-
-          # Assertion tests inside the jail
-          echo "Running assertion tests..."
 
           # Test 1: Verify opencode config exists
           # The config is mounted from the host at ~/.config/opencode
@@ -207,9 +189,24 @@
           fi
           echo "ASSERTION PASSED: www.example.com not reachable without proxy"
 
-          # Test 3: Verify proxy blocks non-allowed hosts (with HTTP_PROXY set)
+
+          # Use socat to forward localhost:MITM_PORT to the Unix socket.
+          # This allows standard HTTP_PROXY env vars to work.
+          # Start socat in background, then use HTTP_PROXY.
+          ${pkgs.socat}/bin/socat TCP-LISTEN:"''${MITM_PORT}",fork,reuseaddr \
+            UNIX-CONNECT:"''${SOCK_DIR}/proxy.sock" &
+          SOCAT_PID=$!
+          sleep 1
+
+          # Now use standard HTTP proxy pointing to localhost
           export HTTP_PROXY="http://127.0.0.1:''${MITM_PORT}"
           export HTTPS_PROXY="http://127.0.0.1:''${MITM_PORT}"
+          export http_proxy="http://127.0.0.1:''${MITM_PORT}"
+          export https_proxy="http://127.0.0.1:''${MITM_PORT}"
+          export NO_PROXY="localhost,127.0.0.1"
+          export no_proxy="localhost,127.0.0.1"
+
+          # Test 3: Verify proxy blocks non-allowed hosts (with HTTP_PROXY set)
           if ${pkgs.curl}/bin/curl -sSf --connect-timeout 5 http://www.example.com >/dev/null 2>&1; then
             echo "ASSERTION FAILED: Proxy allows non-allowed host (www.example.com reachable with proxy)" >&2
             exit 1
@@ -287,22 +284,13 @@
           # incoming TCP port to a Unix socket. This is used by the healthcheck.
           # Inside the jail, we use socat to reverse this - connecting to
           # localhost:PORT and forwarding to the Unix socket.
-          if [ -n "''${ALLOW_HOSTS}" ]; then
-            exec ${ip2unixPkg}/bin/ip2unix \
+          exec ${ip2unixPkg}/bin/ip2unix \
               -r in,port="''${MITM_PORT}",path="''${SOCK_DIR}/proxy.sock",noremove \
               -- ${mitmproxyPkg}/bin/mitmdump \
               --listen-host 127.0.0.1 \
               --listen-port "''${MITM_PORT}" \
               --set confdir="''${MITM_CONF_DIR}" \
               --allow-hosts "''${ALLOW_HOSTS}"
-          else
-            exec ${ip2unixPkg}/bin/ip2unix \
-              -r in,port="''${MITM_PORT}",path="''${SOCK_DIR}/proxy.sock",noremove \
-              -- ${mitmproxyPkg}/bin/mitmdump \
-              --listen-host 127.0.0.1 \
-              --listen-port "''${MITM_PORT}" \
-              --set confdir="''${MITM_CONF_DIR}"
-          fi
         '';
 
         # Combined derivation that provides a small helper script to create a
