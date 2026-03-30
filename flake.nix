@@ -76,14 +76,24 @@
             with jail.combinators;
             (
               baseJailOptions
-              # Config and additional dirs, mounted readwrite/readonly as
-              # requested. Callers should keep these minimal.
+              # Config paths are mounted read-write just like in
+              # andersonjoseph/jailed-agents so that opencode can both read and
+              # update its state.
               ++ (map (p: readwrite (noescape p)) (configPaths ++ extraReadwriteDirs))
               ++ (map (p: readonly (noescape p)) extraReadonlyDirs)
               ++ [ (add-pkg-deps basePackages) ]
               ++ [ (add-pkg-deps extraPkgs) ]
             )
           );
+
+        # Config paths for opencode, matching the upstream jailed-agents flake
+        # so that the host user's opencode config is bound into the jail at the
+        # same locations.
+        opencodeConfigPaths = [
+          "~/.config/opencode"
+          "~/.local/share/opencode"
+          "~/.local/state/opencode"
+        ];
 
         # Plain jailed opencode without network (still useful as a primitive).
         makeJailedOpencodeNoNet =
@@ -106,11 +116,7 @@
               baseJailOptions
               basePackages
               ;
-            configPaths = [
-              "~/.config/opencode"
-              "~/.local/share/opencode"
-              "~/.local/state/opencode"
-            ];
+            configPaths = opencodeConfigPaths;
           };
 
         # ip2unix binary from its own flake.
@@ -133,34 +139,96 @@
           #!${pkgs.bashInteractive}/bin/bash
           set -euo pipefail
 
-          # If the user provided a mitmproxy CA certificate via environment,
-          # write it into the jail (inside the same bind-mounted directory as
-          # the Unix socket, but in a per-run subdirectory) and configure
-          # common TLS env vars so that opencode (Node, curl, etc.) trusts
-          # mitmproxy's leaf certificates.
-          if [ -n "''${MITM_CA_CERT_PEM:-}" ]; then
-            CA_DIR="''${SOCK_DIR:-/tmp/jailed-agents-socket}"
-            CA_PATH="''${CA_DIR}/mitmproxy-ca.pem"
-            printf '%s\n' "''${MITM_CA_CERT_PEM}" > "''${CA_PATH}"
-            chmod 600 "''${CA_PATH}"
+          SOCK_DIR="''${SOCK_DIR:-/tmp/jailed-agents}"
+          MITM_PORT="''${MITM_PORT:-8000}"
+
+          # The mitmproxy CA is at /tmp/jailed-agents/mitmproxy-conf/mitmproxy-ca.pem
+          # after the healthcheck runs (which triggers mitmproxy to generate it).
+          # We need to make it available to TLS clients.
+          MITM_CA_HOST="''${SOCK_DIR}/mitmproxy-conf/mitmproxy-ca.pem"
+
+          if [ -f "''${MITM_CA_HOST}" ]; then
+            # Copy CA to /etc/ssl/certs for system-wide trust
+            mkdir -p /etc/ssl/certs
+            cp "''${MITM_CA_HOST}" /etc/ssl/certs/mitmproxy-ca.pem
+
+            CA_PATH="/etc/ssl/certs/mitmproxy-ca.pem"
 
             # Common env vars used by various TLS stacks.
             export SSL_CERT_FILE="''${CA_PATH}"
             export NODE_EXTRA_CA_CERTS="''${CA_PATH}"
             export REQUESTS_CA_BUNDLE="''${CA_PATH}"
+
+            # Ensure Node/TypeScript runtime actually consults the OpenSSL
+            # CA store (and NODE_EXTRA_CA_CERTS) instead of only using its
+            # built-in certs.
+            if [ -z "''${NODE_OPTIONS:-}" ]; then
+              export NODE_OPTIONS="--use-openssl-ca"
+            else
+              export NODE_OPTIONS="--use-openssl-ca ''${NODE_OPTIONS}"
+            fi
           fi
 
-          # ip2unix runs inside the jail; no network namespace access is
-          # granted to opencode directly. All TCP/IP goes through the Unix
-          # socket at $SOCK_PATH.
-          exec ${ip2unixPkg}/bin/ip2unix \
-            -r out,path="''${SOCK_DIR:-/tmp/jailed-agents-socket}/proxy.sock" \
-            -- ${llm-agents.packages.${system}.opencode}/bin/opencode "$@"
+          # Use socat to forward localhost:MITM_PORT to the Unix socket.
+          # This allows standard HTTP_PROXY env vars to work.
+          # Start socat in background, then use HTTP_PROXY.
+          ${pkgs.socat}/bin/socat TCP-LISTEN:"''${MITM_PORT}",fork,reuseaddr \
+            UNIX-CONNECT:"''${SOCK_DIR}/proxy.sock" &
+          SOCAT_PID=$!
+          sleep 1
+
+          # Now use standard HTTP proxy pointing to localhost
+          export HTTP_PROXY="http://127.0.0.1:''${MITM_PORT}"
+          export HTTPS_PROXY="http://127.0.0.1:''${MITM_PORT}"
+          export http_proxy="http://127.0.0.1:''${MITM_PORT}"
+          export https_proxy="http://127.0.0.1:''${MITM_PORT}"
+          export NO_PROXY="localhost,127.0.0.1"
+          export no_proxy="localhost,127.0.0.1"
+
+          # Assertion tests inside the jail
+          echo "Running assertion tests..."
+
+          # Test 1: Verify opencode config exists
+          # The config is mounted from the host at ~/.config/opencode
+          if [ ! -f "$HOME/.config/opencode/opencode.json" ]; then
+            echo "ASSERTION FAILED: opencode config not found at \$HOME/.config/opencode/opencode.json" >&2
+            echo "HOME=$HOME" >&2
+            ls -la "$HOME/.config/" 2>/dev/null || true
+            exit 1
+          fi
+          echo "ASSERTION PASSED: $HOME/.config/opencode/opencode.json exists"
+
+          # Test 2: Verify no direct network access (without HTTP_PROXY)
+          # Temporarily unset proxy vars and try to reach example.com
+          unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy
+          if ${pkgs.curl}/bin/curl -sSf --connect-timeout 5 http://www.example.com >/dev/null 2>&1; then
+            echo "ASSERTION FAILED: Direct network access is allowed (www.example.com reachable without proxy)" >&2
+            exit 1
+          fi
+          echo "ASSERTION PASSED: www.example.com not reachable without proxy"
+
+          # Test 3: Verify proxy blocks non-allowed hosts (with HTTP_PROXY set)
+          export HTTP_PROXY="http://127.0.0.1:''${MITM_PORT}"
+          export HTTPS_PROXY="http://127.0.0.1:''${MITM_PORT}"
+          if ${pkgs.curl}/bin/curl -sSf --connect-timeout 5 http://www.example.com >/dev/null 2>&1; then
+            echo "ASSERTION FAILED: Proxy allows non-allowed host (www.example.com reachable with proxy)" >&2
+            exit 1
+          fi
+          echo "ASSERTION PASSED: www.example.com not reachable with proxy (blocked by allow-list)"
+
+          echo "All assertion tests passed!"
+
+          # Run opencode and ensure socat is killed when it exits
+          trap "kill ''${SOCAT_PID} 2>/dev/null || true" EXIT
+
+          exec ${llm-agents.packages.${system}.opencode}/bin/opencode "$@"
         '';
 
         # Jailed opencode that expects SOCK_DIR to be set to a tmp directory
         # containing proxy.sock. The jail has no network; only the socket path
-        # is mounted (readwrite) from the host.
+        # is mounted (readwrite) from the host. The mitmproxy CA is mounted as
+        # an OS-level cert at /etc/ssl/certs/mitmproxy-ca.pem based on the
+        # per-run mitmproxy confdir.
         jailedOpencodeViaUnixSocket =
           { name ? "jailed-opencode-ip2unix" }:
           let
@@ -172,17 +240,32 @@
           jail name opencodeWrapped (
             with jail.combinators;
             baseJailOptions
-            # Shared Unix socket directory, mounted readwrite from the host.
-            ++ [ (readwrite (noescape "/tmp/jailed-agents-socket")) ]
-            ++ [ (add-pkg-deps (commonPkgs ++ [ ip2unixPkg llm-agents.packages.${system}.opencode ])) ]
+            # Config paths - mount the host's opencode config into the jail
+            # These use tilde expansion to get the actual host home path
+            ++ (map (p: readwrite (noescape p)) opencodeConfigPaths)
+            ++ [ (add-pkg-deps (commonPkgs ++ [ ip2unixPkg pkgs.socat llm-agents.packages.${system}.opencode ])) ]
+            # At build time, we always add bind mounts for the socket directory
+            # and mitmproxy config directory. At runtime, these directories exist
+            # on the host and the bind mounts will work. The CA will be in the
+            # mitmproxy-conf directory after mitmproxy runs on the host.
+            ++ [ (add-runtime ''
+                   SOCK_DIR="/tmp/jailed-agents"
+                   MITM_CONF_DIR="''${SOCK_DIR}/mitmproxy-conf"
+
+                   # Always bind the socket directory
+                   RUNTIME_ARGS+=(--bind "''${SOCK_DIR}" "''${SOCK_DIR}")
+
+                   # Always bind the mitmproxy config directory
+                   RUNTIME_ARGS+=(--bind "''${MITM_CONF_DIR}" "''${MITM_CONF_DIR}")
+                 '') ]
           );
 
-        # Host-side mitmproxy (web UI) that listens on 127.0.0.1:PORT but is
-        # wrapped by ip2unix so that from the jailed opencode we only see a
-        # Unix socket at /tmp/jailed-agents-socket/proxy.sock. mitmproxy itself
-        # is *not* jailed; only opencode runs inside jail.nix. We use
-        # `mitmweb` instead of the TUI `mitmproxy` binary to avoid any TTY
-        # requirements.
+        # Host-side mitmproxy that listens on 127.0.0.1:PORT but is wrapped by
+        # ip2unix so that from the jailed opencode we only see a Unix socket
+        # at $SOCK_DIR/proxy.sock. mitmproxy itself is *not* jailed; only
+        # opencode runs inside jail.nix. We use `mitmdump` (no web UI) to
+        # avoid port collisions and TTY requirements. A per-run mitmproxy
+        # config dir is used so that a fresh CA is generated on each run.
         mitmproxyWrapped = pkgs.writeScriptBin "mitmproxy-ip2unix" ''
           #!${pkgs.bashInteractive}/bin/bash
           set -euo pipefail
@@ -195,42 +278,49 @@
           # setting MITM_ALLOW_HOSTS explicitly.
           ALLOW_HOSTS="''${MITM_ALLOW_HOSTS:-models.dev}"
 
-          # Web UI port and options for mitmweb.
-          MITM_WEB_PORT="''${MITM_WEB_PORT:-8081}"
+          # Fixed socket directory path - must match the jail's bind mount.
+          SOCK_DIR="''${SOCK_DIR:-/tmp/jailed-agents}"
+          MITM_CONF_DIR="''${MITM_CONF_DIR:-"''${SOCK_DIR}/mitmproxy-conf"}"
+          mkdir -p "''${MITM_CONF_DIR}"
 
-          # ip2unix wraps mitmweb, redirecting in/out TCP sockets on MITM_PORT
-          # to the Unix domain socket at $SOCK_DIR/proxy.sock. mitmweb itself
-          # still thinks it is speaking TCP on 127.0.0.1:MITM_PORT.
+          # mitmproxy runs in transparent mode. We use ip2unix to convert the
+          # incoming TCP port to a Unix socket. This is used by the healthcheck.
+          # Inside the jail, we use socat to reverse this - connecting to
+          # localhost:PORT and forwarding to the Unix socket.
           if [ -n "''${ALLOW_HOSTS}" ]; then
             exec ${ip2unixPkg}/bin/ip2unix \
-              -r in,port="''${MITM_PORT}",path="''${SOCK_DIR:-/tmp/jailed-agents-socket}/proxy.sock",noremove \
-              -- ${mitmproxyPkg}/bin/mitmweb \
+              -r in,port="''${MITM_PORT}",path="''${SOCK_DIR}/proxy.sock",noremove \
+              -- ${mitmproxyPkg}/bin/mitmdump \
               --listen-host 127.0.0.1 \
               --listen-port "''${MITM_PORT}" \
-              --web-host 127.0.0.1 \
-              --web-port "''${MITM_WEB_PORT}" \
+              --set confdir="''${MITM_CONF_DIR}" \
               --allow-hosts "''${ALLOW_HOSTS}"
           else
             exec ${ip2unixPkg}/bin/ip2unix \
-              -r in,port="''${MITM_PORT}",path="''${SOCK_DIR:-/tmp/jailed-agents-socket}/proxy.sock",noremove \
-              -- ${mitmproxyPkg}/bin/mitmweb \
+              -r in,port="''${MITM_PORT}",path="''${SOCK_DIR}/proxy.sock",noremove \
+              -- ${mitmproxyPkg}/bin/mitmdump \
               --listen-host 127.0.0.1 \
               --listen-port "''${MITM_PORT}" \
-              --web-host 127.0.0.1 \
-              --web-port "''${MITM_WEB_PORT}"
+              --set confdir="''${MITM_CONF_DIR}"
           fi
         '';
 
         # Combined derivation that provides a small helper script to create a
         # shared tmp directory and run both jailed processes pointing at the
         # same Unix socket.
+        #
+        # IMPORTANT: We use a fixed path (/tmp/jailed-agents) for the socket
+        # directory because the jail's bind mount is configured at build time
+        # via add-runtime. Both the host wrapper and the jail wrapper know this
+        # fixed path, avoiding the issue where SOCK_DIR is empty at build time.
         combinedOpencodeWithMitm = pkgs.writeScriptBin "opencode-with-mitm" ''
           #!${pkgs.bashInteractive}/bin/bash
           set -euo pipefail
 
-          # Per-run directory for the shared Unix socket and CA used by both
-          # jails. Using mktemp avoids collisions and leftover state.
-          SOCK_DIR="$(mktemp -d /tmp/jailed-agents-socket.XXXXXX)"
+          # Fixed socket directory path - must match what the jail binds at
+          # build time. We use /tmp/jailed-agents which is writable by any user.
+          SOCK_DIR="/tmp/jailed-agents"
+          mkdir -p "''${SOCK_DIR}"
           export SOCK_DIR
 
           # Ensure mitmproxy and the ip2unix rule agree on the proxy port.
@@ -257,29 +347,44 @@
           }
           trap cleanup EXIT
 
-          # Health check: ensure that models.dev (or a user-specified host via
-          # HEALTH_HOST) is reachable through the same ip2unix + mitmproxy
-          # pipeline before starting the agent. This way failures surface
-          # early on the host instead of from inside the jail.
+          # Fixed socket path for healthcheck (must match jail bind mount)
+          SOCK_DIR="''${SOCK_DIR:-/tmp/jailed-agents}"
+
+          # Host-side health check: use ip2unix to forward curl's connection
+          # to mitmproxy via the Unix socket. This tests the proxy path and
+          # forces CA generation.
           HEALTH_HOST="''${HEALTH_HOST:-models.dev}"
           HEALTH_MAX_RETRIES="''${HEALTH_MAX_RETRIES:-5}"
           i=0
           while [ "''${i}" -lt "''${HEALTH_MAX_RETRIES}" ]; do
             if ${ip2unixPkg}/bin/ip2unix \
               -r out,path="''${SOCK_DIR}/proxy.sock" \
-              -- ${pkgs.curl}/bin/curl -ksSf "https://''${HEALTH_HOST}" >/dev/null; then
+              -- ${pkgs.curl}/bin/curl -ksSf "https://''${HEALTH_HOST}" >/dev/null 2>&1; then
               break
             fi
             i=$((i + 1))
             sleep 1
           done
           if [ "''${i}" -ge "''${HEALTH_MAX_RETRIES}" ]; then
-            echo "ERROR: ''${HEALTH_HOST} is not reachable via mitmproxy/ip2unix after ''${HEALTH_MAX_RETRIES} attempts" >&2
+            echo "ERROR: ''${HEALTH_HOST} is not reachable via mitmproxy after ''${HEALTH_MAX_RETRIES} attempts" >&2
             exit 1
           fi
 
-          # Run jailed opencode, which talks to mitmproxy via SOCK_DIR/proxy.sock.
-          ${jailedOpencodeViaUnixSocket { }}/bin/jailed-opencode-ip2unix "$@"
+          SOCK_DIR="''${SOCK_DIR:-/tmp/jailed-agents}"
+
+          if [ "''${OPENCODE_DISABLE_JAIL:-0}" = "1" ]; then
+            # Debug mode: run opencode on the host, but still wrap it with
+            # ip2unix so all network traffic goes through the mitmproxy
+            # Unix socket. This helps confirm TLS and proxy behavior without
+            # the additional complexity of the jail.
+            exec ${ip2unixPkg}/bin/ip2unix \
+              -r out,path="''${SOCK_DIR}/proxy.sock" \
+              -- ${llm-agents.packages.${system}.opencode}/bin/opencode "$@"
+          else
+            # Normal mode: run jailed opencode, which talks to mitmproxy via
+            # SOCK_DIR/proxy.sock.
+            ${jailedOpencodeViaUnixSocket { }}/bin/jailed-opencode-ip2unix "$@"
+          fi
         '';
 
       in
