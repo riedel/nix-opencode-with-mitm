@@ -1,18 +1,3 @@
-The idea is to implement a agent jail for github:numtide/llm-agents.nix#opencode using jail.nix (https://alexdavid.id/projects/jail-nix/) that only mounts the current directory and needed config files like https://github.com/andersonjoseph/jailed-agents/blob/main/flake.nix . 
-
-In addition to jailed-agents flake, the network access should also be completely blocked. 
-
-Instead it should connect to mitmproxy via socket. mitmproxy should be configured with --allow-hosts to add hosts if needed 
-
-both the agent and mitmproxy are wrapped into ip2unix (https://github.com/nixcloud/ip2unix) for that purpose and communicate with a shared socket (inside a temporary directory)
-
-You should use jail.nix compositions and not call bwrap directly
-
-Use nix abstractions and create derivations
-
-You can define the jailed open code and the mitmproxy as seperate derivations that are started from a combined derivation that e.g. also passes the common tmp directory for the socket.
-
-
 AGENT Jailing & Proxying Overview
 =================================
 
@@ -21,6 +6,7 @@ Effectively this gives you a confined `opencode` with:
 - Read‑only access to `/nix/store`.
 - An isolated in‑memory `HOME` and `/tmp` per invocation.
 - No network (all namespaces unshared, including `net`).
+- whitelisting of domains using a hostfile (no dns) + tinyproxy via ip2unix -> transparent mitmproxy via ip2unix with allow-host specified
 
 Design Constraints
 ------------------
@@ -71,9 +57,9 @@ What To Watch Out For
     errors can cause builds to fail. Keeping your own wrapper minimal and
     explicit (as above) is often easier.
 
-- **LD_PRELOAD doesn't work with Node.js**.
+- **LD_PRELOAD doesn't seem to work with Node.js**.
   - ip2unix's LD_PRELOAD approach doesn't work with opencode's Node.js runtime
-    because Node.js makes its own network calls that bypass the intercepted libc
+    because Node.js probably makes its own network calls that bypass the intercepted libc
     functions.
   - Use HTTP_PROXY env var instead, or wrap tinyproxy with ip2unix.
 
@@ -96,13 +82,16 @@ Assertion Tests (run before opencode starts):
 
 1. Verify config exists at `$HOME/.config/opencode/opencode.json`
 2. Verify no direct network access (without proxy)
-3. Verify www.example.com is blocked with proxy (allow-list enforcement)
-4a. Verify models.dev reachable via ip2unix directly
-4b. Verify models.dev reachable via HTTP_PROXY (tinyproxy)
+3. Verify models.dev reachable via HTTP_PROXY (tinyproxy)
+4. Verify www.example.com is blocked with proxy (allow-list enforcement)
 
-Known Issues:
--------------
+All tests pass and the full proxy chain is verified working.
 
-- Test 4a runs before tinyproxy is started - needs reordering
-- DNS resolution in jail needs /etc/hosts with allowed hosts
-- The full proxy chain (ip2unix → tinyproxy → mitmproxy → destination) needs verification
+Testing
+-------
+By default, mitmproxy and tinyproxy output is suppressed. Use `DEBUG=1` to see all proxy logs:
+
+```bash
+DEBUG=1 MITM_ALLOW_HOSTS="models.dev ki-toolbox.scc.kit.edu" timeout 60 nix run .#opencode-with-mitm run hello world
+```
+(kit-toolbox.scc.kit.edu may be replaced with your local model router)

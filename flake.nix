@@ -204,17 +204,31 @@
           # Use tinyproxy wrapped with ip2unix.
           # ip2unix converts tinyproxy's TCP connections to Unix socket.
           # mitmproxy runs in transparent mode and enforces allow-list.
+          # Quiet by default, only show output if DEBUG=1
+          if [ "''${DEBUG:-0}" = "1" ]; then
+            TINY_LOGLEVEL="Info"
+          else
+            TINY_LOGLEVEL="Error"
+          fi
           cat > /tmp/tinyproxy.conf << EOF
 Port ''${MITM_PORT}
 Listen 127.0.0.1
 ConnectPort 443
 ConnectPort 80
+LogLevel ''${TINY_LOGLEVEL}
 EOF
 
           # Wrap tinyproxy with ip2unix to forward to Unix socket
-          ${ip2unixPkg}/bin/ip2unix \
-            -r out,path="''${SOCK_DIR}/proxy.sock" \
-            -- ${pkgs.tinyproxy}/bin/tinyproxy -c /tmp/tinyproxy.conf -d &
+          if [ "''${DEBUG:-0}" = "1" ]; then
+            ${ip2unixPkg}/bin/ip2unix \
+              -r out,path="''${SOCK_DIR}/proxy.sock" \
+              -- ${pkgs.tinyproxy}/bin/tinyproxy -c /tmp/tinyproxy.conf -d &
+          else
+            ${ip2unixPkg}/bin/ip2unix \
+              -r out,path="''${SOCK_DIR}/proxy.sock" \
+              -- ${pkgs.tinyproxy}/bin/tinyproxy -c /tmp/tinyproxy.conf -d \
+              >/dev/null 2>&1 &
+          fi
           TINY_PID=$!
           sleep 1
 
@@ -314,13 +328,27 @@ EOF
           # incoming TCP port to a Unix socket. This is used by the healthcheck.
           # Inside the jail, we use socat to reverse this - connecting to
           # localhost:PORT and forwarding to the Unix socket.
-          exec ${ip2unixPkg}/bin/ip2unix \
-              -r in,port="''${MITM_PORT}",path="''${SOCK_DIR}/proxy.sock",noremove \
-              -- ${mitmproxyPkg}/bin/mitmdump \
-              --listen-host 127.0.0.1 \
-              --listen-port "''${MITM_PORT}" \
-              --set confdir="''${MITM_CONF_DIR}" \
-              --allow-hosts "''${ALLOW_HOSTS}"
+          # Quiet by default, only show output if DEBUG=1
+          if [ "''${DEBUG:-0}" = "1" ]; then
+            exec ${ip2unixPkg}/bin/ip2unix \
+                -r in,port="''${MITM_PORT}",path="''${SOCK_DIR}/proxy.sock",noremove \
+                -- ${mitmproxyPkg}/bin/mitmdump \
+                --listen-host 127.0.0.1 \
+                --listen-port "''${MITM_PORT}" \
+                --set confdir="''${MITM_CONF_DIR}" \
+                --allow-hosts "''${ALLOW_HOSTS}"
+          else
+            exec ${ip2unixPkg}/bin/ip2unix \
+                -r in,port="''${MITM_PORT}",path="''${SOCK_DIR}/proxy.sock",noremove \
+                -- ${mitmproxyPkg}/bin/mitmdump \
+                --listen-host 127.0.0.1 \
+                --listen-port "''${MITM_PORT}" \
+                --set confdir="''${MITM_CONF_DIR}" \
+                --set loglevel=ERROR \
+                --set flow_detail=0 \
+                --allow-hosts "''${ALLOW_HOSTS}" \
+                2>/dev/null
+          fi
         '';
 
         # Combined derivation that provides a small helper script to create a
