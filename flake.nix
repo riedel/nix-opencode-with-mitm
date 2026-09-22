@@ -119,11 +119,14 @@
             configPaths = opencodeConfigPaths;
           };
 
-        # ip2unix binary from its own flake.
-        ip2unixPkg = ip2unix.packages.${system}.ip2unix;
+         # ip2unix binary from its own flake.
+         ip2unixPkg = ip2unix.packages.${system}.ip2unix;
 
-        # mitmproxy from nixpkgs.
-        mitmproxyPkg = pkgs.mitmproxy;
+         # mitmproxy from nixpkgs.
+         mitmproxyPkg = pkgs.mitmproxy;
+
+         # wrangler from nixpkgs.
+         wranglerPkg = pkgs.wrangler;
 
         # Wrapper script for jailed opencode that:
         # - Talks to mitmproxy via a fixed Unix socket path
@@ -135,132 +138,225 @@
         #
         # The jail wrapper itself is produced later; this is only the
         # inner script that will be the jail entrypoint.
-        opencodeWrapped = pkgs.writeScriptBin "opencode-ip2unix" ''
-          #!${pkgs.bashInteractive}/bin/bash
-          set -euo pipefail
+opencodeWrapped = pkgs.writeScriptBin "opencode-ip2unix" ''
+           #!${pkgs.bashInteractive}/bin/bash
+           set -euo pipefail
 
-          SOCK_DIR="''${SOCK_DIR:-/tmp/jailed-agents}"
-          MITM_PORT="''${MITM_PORT:-8000}"
+           SOCK_DIR="''${SOCK_DIR:-/tmp/jailed-agents}"
+           MITM_PORT="''${MITM_PORT:-8000}"
 
-          # The mitmproxy CA is at /tmp/jailed-agents/mitmproxy-conf/mitmproxy-ca.pem
-          # after the healthcheck runs (which triggers mitmproxy to generate it).
-          # We need to make it available to TLS clients.
-          MITM_CA_HOST="''${SOCK_DIR}/mitmproxy-conf/mitmproxy-ca.pem"
+           # The mitmproxy CA is at /tmp/jailed-agents/mitmproxy-conf/mitmproxy-ca.pem
+           # after the healthcheck runs (which triggers mitmproxy to generate it).
+           # We need to make it available to TLS clients.
+           MITM_CA_HOST="''${SOCK_DIR}/mitmproxy-conf/mitmproxy-ca.pem"
 
-          if [ -f "''${MITM_CA_HOST}" ]; then
-            # Copy CA to /etc/ssl/certs for system-wide trust
-            mkdir -p /etc/ssl/certs
-            cp "''${MITM_CA_HOST}" /etc/ssl/certs/mitmproxy-ca.pem
+           if [ -f "''${MITM_CA_HOST}" ]; then
+             # Copy CA to /etc/ssl/certs for system-wide trust
+             mkdir -p /etc/ssl/certs
+             cp "''${MITM_CA_HOST}" /etc/ssl/certs/mitmproxy-ca.pem
 
-            CA_PATH="/etc/ssl/certs/mitmproxy-ca.pem"
+             CA_PATH="/etc/ssl/certs/mitmproxy-ca.pem"
 
-            # Common env vars used by various TLS stacks.
-            export SSL_CERT_FILE="''${CA_PATH}"
-            export NODE_EXTRA_CA_CERTS="''${CA_PATH}"
-            export REQUESTS_CA_BUNDLE="''${CA_PATH}"
+             # Common env vars used by various TLS stacks.
+             export SSL_CERT_FILE="''${CA_PATH}"
+             export NODE_EXTRA_CA_CERTS="''${CA_PATH}"
+             export REQUESTS_CA_BUNDLE="''${CA_PATH}"
 
-            # Ensure Node/TypeScript runtime actually consults the OpenSSL
-            # CA store (and NODE_EXTRA_CA_CERTS) instead of only using its
-            # built-in certs.
-            if [ -z "''${NODE_OPTIONS:-}" ]; then
-              export NODE_OPTIONS="--use-openssl-ca"
-            else
-              export NODE_OPTIONS="--use-openssl-ca ''${NODE_OPTIONS}"
-            fi
-          fi
+             # Ensure Node/TypeScript runtime actually consults the OpenSSL
+             # CA store (and NODE_EXTRA_CA_CERTS) instead of only using its
+             # built-in certs.
+             if [ -z "''${NODE_OPTIONS:-}" ]; then
+               export NODE_OPTIONS="--use-openssl-ca"
+             else
+               export NODE_OPTIONS="--use-openssl-ca ''${NODE_OPTIONS}"
+             fi
+           fi
 
 
-          ALLOW_HOSTS="''${MITM_ALLOW_HOSTS:-models.dev}"
+           ALLOW_HOSTS="''${MITM_ALLOW_HOSTS:-models.dev}"
 
-          # Build /etc/hosts with resolved IPs for allowed hosts
-          # The jail has no network, so we must pre-resolve DNS
-          mkdir -p /tmp/jailed-etc
-          echo "127.0.0.1 localhost" > /tmp/jailed-etc/hosts
-          for host in ''${ALLOW_HOSTS}; do
-            if hostIp=$(getent hosts ''${host} 2>/dev/null | awk '{print $1}'); then
-              echo "''${hostIp} ''${host}" >> /tmp/jailed-etc/hosts
-            fi
-          done
+           # Build /etc/hosts with resolved IPs for allowed hosts
+           # The jail has no network, so we must pre-resolve DNS
+           mkdir -p /tmp/jailed-etc
+           echo "127.0.0.1 localhost" > /tmp/jailed-etc/hosts
+           for host in ''${ALLOW_HOSTS}; do
+             if hostIp=$(getent hosts ''${host} 2>/dev/null | awk '{print $1}'); then
+               echo "''${hostIp} ''${host}" >> /tmp/jailed-etc/hosts
+             fi
+           done
 
-          # Test 1: Verify opencode config exists
-          # The config is mounted from the host at ~/.config/opencode
-          if [ ! -f "$HOME/.config/opencode/opencode.json" ]; then
-            echo "ASSERTION FAILED: opencode config not found at \$HOME/.config/opencode/opencode.json" >&2
-            echo "HOME=$HOME" >&2
-            ls -la "$HOME/.config/" 2>/dev/null || true
-            exit 1
-          fi
-          echo "ASSERTION PASSED: $HOME/.config/opencode/opencode.json exists"
+           # Test 1: Verify opencode config exists
+           # The config is mounted from the host at ~/.config/opencode
+           if [ ! -f "$HOME/.config/opencode/opencode.json" ]; then
+             echo "ASSERTION FAILED: opencode config not found at \$HOME/.config/opencode/opencode.json" >&2
+             echo "HOME=$HOME" >&2
+             ls -la "$HOME/.config/" 2>/dev/null || true
+             exit 1
+           fi
+           echo "ASSERTION PASSED: $HOME/.config/opencode/opencode.json exists"
 
-          # Test 2: Verify no direct network access (without HTTP_PROXY)
-          # Temporarily unset proxy vars and try to reach example.com
-          unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy
-          if ${pkgs.curl}/bin/curl -sSf --connect-timeout 5 http://www.example.com >/dev/null 2>&1; then
-            echo "ASSERTION FAILED: Direct network access is allowed (www.example.com reachable without proxy)" >&2
-            exit 1
-          fi
-          echo "ASSERTION PASSED: www.example.com not reachable without proxy"
+           # Test 2: Verify no direct network access (without HTTP_PROXY)
+           # Temporarily unset proxy vars and try to reach example.com
+           unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy
+           if ${pkgs.curl}/bin/curl -sSf --connect-timeout 5 http://www.example.com >/dev/null 2>&1; then
+             echo "ASSERTION FAILED: Direct network access is allowed (www.example.com reachable without proxy)" >&2
+             exit 1
+           fi
+           echo "ASSERTION PASSED: www.example.com not reachable without proxy"
 
-          # Use tinyproxy wrapped with ip2unix.
-          # ip2unix converts tinyproxy's TCP connections to Unix socket.
-          # mitmproxy runs in transparent mode and enforces allow-list.
-          # Quiet by default, only show output if DEBUG=1
-          if [ "''${DEBUG:-0}" = "1" ]; then
-            TINY_LOGLEVEL="Info"
-          else
-            TINY_LOGLEVEL="Error"
-          fi
-          cat > /tmp/tinyproxy.conf << EOF
-Port ''${MITM_PORT}
-Listen 127.0.0.1
-ConnectPort 443
-ConnectPort 80
-LogLevel ''${TINY_LOGLEVEL}
-EOF
+           # Use tinyproxy wrapped with ip2unix.
+           # ip2unix converts tinyproxy's TCP connections to Unix socket.
+           # mitmproxy runs in transparent mode and enforces allow-list.
+           # Quiet by default, only show output if DEBUG=1
+           if [ "''${DEBUG:-0}" = "1" ]; then
+             TINY_LOGLEVEL="Info"
+           else
+             TINY_LOGLEVEL="Error"
+           fi
+           cat > /tmp/tinyproxy.conf << EOF
+ Port ''${MITM_PORT}
+ Listen 127.0.0.1
+ ConnectPort 443
+ ConnectPort 80
+ LogLevel ''${TINY_LOGLEVEL}
+ EOF
 
-          # Wrap tinyproxy with ip2unix to forward to Unix socket
-          if [ "''${DEBUG:-0}" = "1" ]; then
-            ${ip2unixPkg}/bin/ip2unix \
-              -r out,path="''${SOCK_DIR}/proxy.sock" \
-              -- ${pkgs.tinyproxy}/bin/tinyproxy -c /tmp/tinyproxy.conf -d &
-          else
-            ${ip2unixPkg}/bin/ip2unix \
-              -r out,path="''${SOCK_DIR}/proxy.sock" \
-              -- ${pkgs.tinyproxy}/bin/tinyproxy -c /tmp/tinyproxy.conf -d \
-              >/dev/null 2>&1 &
-          fi
-          TINY_PID=$!
-          sleep 1
+           # Wrap tinyproxy with ip2unix to forward to Unix socket
+           if [ "''${DEBUG:-0}" = "1" ]; then
+             ${ip2unixPkg}/bin/ip2unix \
+               -r out,path="''${SOCK_DIR}/proxy.sock" \
+               -- ${pkgs.tinyproxy}/bin/tinyproxy -c /tmp/tinyproxy.conf -d &
+           else
+             ${ip2unixPkg}/bin/ip2unix \
+               -r out,path="''${SOCK_DIR}/proxy.sock" \
+               -- ${pkgs.tinyproxy}/bin/tinyproxy -c /tmp/tinyproxy.conf -d \
+               >/dev/null 2>&1 &
+           fi
+           TINY_PID=$!
+           sleep 1
 
-          # Now use standard HTTP proxy pointing to localhost
-          export HTTP_PROXY="http://127.0.0.1:''${MITM_PORT}"
-          export HTTPS_PROXY="http://127.0.0.1:''${MITM_PORT}"
-          export http_proxy="http://127.0.0.1:''${MITM_PORT}"
-          export https_proxy="http://127.0.0.1:''${MITM_PORT}"
-          export NO_PROXY="localhost,127.0.0.1"
-          export no_proxy="localhost,127.0.0.1"
+           # Now use standard HTTP proxy pointing to localhost
+           export HTTP_PROXY="http://127.0.0.1:''${MITM_PORT}"
+           export HTTPS_PROXY="http://127.0.0.1:''${MITM_PORT}"
+           export http_proxy="http://127.0.0.1:''${MITM_PORT}"
+           export https_proxy="http://127.0.0.1:''${MITM_PORT}"
+           export NO_PROXY="localhost,127.0.0.1"
+           export no_proxy="localhost,127.0.0.1"
 
-          # Test 3: Verify allowed host is reachable via HTTP_PROXY (tinyproxy)
-          if ! ${pkgs.curl}/bin/curl -sSf --connect-timeout 10 https://models.dev >/dev/null 2>&1; then
-            echo "ASSERTION FAILED: models.dev not reachable via HTTP_PROXY" >&2
-            exit 1
-          fi
-          echo "ASSERTION PASSED: models.dev is reachable via HTTP_PROXY"
+           # Test 3: Verify allowed host is reachable via HTTP_PROXY (tinyproxy)
+           if ! ${pkgs.curl}/bin/curl -sSf --connect-timeout 10 https://models.dev >/dev/null 2>&1; then
+             echo "ASSERTION FAILED: models.dev not reachable via HTTP_PROXY" >&2
+             exit 1
+           fi
+           echo "ASSERTION PASSED: models.dev is reachable via HTTP_PROXY"
 
-          # Test 4: Verify proxy blocks non-allowed hosts (with HTTP_PROXY set)
-          if ${pkgs.curl}/bin/curl -sSf --connect-timeout 5 http://www.example.com >/dev/null 2>&1; then
-            echo "ASSERTION FAILED: Proxy allows non-allowed host (www.example.com reachable with proxy)" >&2
-            exit 1
-          fi
-          echo "ASSERTION PASSED: www.example.com not reachable with proxy (blocked by allow-list)"
+           # Test 4: Verify proxy blocks non-allowed hosts (with HTTP_PROXY set)
+           if ${pkgs.curl}/bin/curl -sSf --connect-timeout 5 http://www.example.com >/dev/null 2>&1; then
+             echo "ASSERTION FAILED: Proxy allows non-allowed host (www.example.com reachable with proxy)" >&2
+             exit 1
+           fi
+           echo "ASSERTION PASSED: www.example.com not reachable with proxy (blocked by allow-list)"
 
-          echo "All assertion tests passed!"
+           echo "All assertion tests passed!"
 
-          # Run opencode and ensure tinyproxy is killed when it exits
-          trap "kill ''${TINY_PID} 2>/dev/null || true" EXIT
+           # Run opencode and ensure tinyproxy is killed when it exits
+           trap "kill ''${TINY_PID} 2>/dev/null || true" EXIT
 
-          exec ${llm-agents.packages.${system}.opencode}/bin/opencode "$@"
-        '';
+           exec ${llm-agents.packages.${system}.opencode}/bin/opencode "$@"
+         '';
+
+         # wrangler wrapped with ip2unix.
+         # Similar to opencodeWrapped but simplified for wrangler.
+         wranglerWrapped = pkgs.writeScriptBin "wrangler-ip2unix" ''
+           #!${pkgs.bashInteractive}/bin/bash
+           set -euo pipefail
+
+           SOCK_DIR="''${SOCK_DIR:-/tmp/jailed-agents}"
+           MITM_PORT="''${MITM_PORT:-8000}"
+
+           # The mitmproxy CA is at /tmp/jailed-agents/mitmproxy-conf/mitmproxy-ca.pem
+           # after the healthcheck runs (which triggers mitmproxy to generate it).
+           # We need to make it available to TLS clients.
+           MITM_CA_HOST="''${SOCK_DIR}/mitmproxy-conf/mitmproxy-ca.pem"
+
+           if [ -f "''${MITM_CA_HOST}" ]; then
+             # Copy CA to /etc/ssl/certs for system-wide trust
+             mkdir -p /etc/ssl/certs
+             cp "''${MITM_CA_HOST}" /etc/ssl/certs/mitmproxy-ca.pem
+
+             CA_PATH="/etc/ssl/certs/mitmproxy-ca.pem"
+
+             # Common env vars used by various TLS stacks.
+             export SSL_CERT_FILE="''${CA_PATH}"
+             export NODE_EXTRA_CA_CERTS="''${CA_PATH}"
+             export REQUESTS_CA_BUNDLE="''${CA_PATH}"
+
+             # Ensure Node/TypeScript runtime actually consults the OpenSSL
+             # CA store (and NODE_EXTRA_CA_CERTS) instead of only using its
+             # built-in certs.
+             if [ -z "''${NODE_OPTIONS:-}" ]; then
+               export NODE_OPTIONS="--use-openssl-ca"
+             else
+               export NODE_OPTIONS="--use-openssl-ca ''${NODE_OPTIONS}"
+             fi
+           fi
+
+           ALLOW_HOSTS="''${MITM_ALLOW_HOSTS:-models.dev}"
+
+           # Build /etc/hosts with resolved IPs for allowed hosts
+           # The jail has no network, so we must pre-resolve DNS
+           mkdir -p /tmp/jailed-etc
+           echo "127.0.0.1 localhost" > /tmp/jailed-etc/hosts
+           for host in ''${ALLOW_HOSTS}; do
+             if hostIp=$(getent hosts ''${host} 2>/dev/null | awk '{print $1}'); then
+               echo "''${hostIp} ''${host}" >> /tmp/jailed-etc/hosts
+             fi
+           done
+
+           # Use tinyproxy wrapped with ip2unix.
+           # ip2unix converts tinyproxy's TCP connections to Unix socket.
+           # mitmproxy runs in transparent mode and enforces allow-list.
+           # Quiet by default, only show output if DEBUG=1
+           if [ "''${DEBUG:-0}" = "1" ]; then
+             TINY_LOGLEVEL="Info"
+           else
+             TINY_LOGLEVEL="Error"
+           fi
+           cat > /tmp/tinyproxy.conf << EOF
+ Port ''${MITM_PORT}
+ Listen 127.0.0.1
+ ConnectPort 443
+ ConnectPort 80
+ LogLevel ''${TINY_LOGLEVEL}
+ EOF
+
+           # Wrap tinyproxy with ip2unix to forward to Unix socket
+           if [ "''${DEBUG:-0}" = "1" ]; then
+             ${ip2unixPkg}/bin/ip2unix \
+               -r out,path="''${SOCK_DIR}/proxy.sock" \
+               -- ${pkgs.tinyproxy}/bin/tinyproxy -c /tmp/tinyproxy.conf -d &
+           else
+             ${ip2unixPkg}/bin/ip2unix \
+               -r out,path="''${SOCK_DIR}/proxy.sock" \
+               -- ${pkgs.tinyproxy}/bin/tinyproxy -c /tmp/tinyproxy.conf -d \
+               >/dev/null 2>&1 &
+           fi
+           TINY_PID=$!
+           sleep 1
+
+           # Now use standard HTTP proxy pointing to localhost
+           export HTTP_PROXY="http://127.0.0.1:''${MITM_PORT}"
+           export HTTPS_PROXY="http://127.0.0.1:''${MITM_PORT}"
+           export http_proxy="http://127.0.0.1:''${MITM_PORT}"
+           export https_proxy="http://127.0.0.1:''${MITM_PORT}"
+           export NO_PROXY="localhost,127.0.0.1"
+           export no_proxy="localhost,127.0.0.1"
+
+           # Run wrangler and ensure tinyproxy is killed when it exits
+           trap "kill ''${TINY_PID} 2>/dev/null || true" EXIT
+
+           exec ${wranglerPkg}/bin/wrangler "$@"
+         '';
 
         # Jailed opencode that expects SOCK_DIR to be set to a tmp directory
         # containing proxy.sock. The jail has no network; only the socket path
